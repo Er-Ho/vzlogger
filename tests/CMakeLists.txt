@@ -10,6 +10,7 @@ list(APPEND test_sources
     ../src/api/Volkszaehler.cpp
     ../src/CurlSessionProvider.cpp
     ../src/protocols/MeterW1therm.cpp
+    ../src/protocols/MeterMqtt.cpp
     ../src/api/hmac.cpp
 )
 

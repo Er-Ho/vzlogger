@@ -32,6 +32,7 @@ set(proto_srcs
   ${ocr_srcs}
   MeterFile.cpp
   MeterExec.cpp
+  MeterMqtt.cpp ../../include/protocols/MeterMqtt.hpp
   MeterRandom.cpp
   MeterW1therm.cpp ../../include/protocols/MeterW1therm.hpp
   ${oms_srcs}
