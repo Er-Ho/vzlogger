@@ -44,6 +44,7 @@ MeterMqtt::MeterMqtt(std::list<Option> options)
 			throw vz::VZException("MQTT host must not be empty");
 	} catch (vz::VZException &e) {
 		print(log_alert, "Missing or invalid host: %s", "mqtt", name().c_str());
+		throw;
 	}
 		// MQTT subscription (required)mqtt", 
 	try {
@@ -224,6 +225,7 @@ int MeterMqtt::close() {
     {
         std::lock_guard<std::mutex> lock(_mutex);
         _pending.clear();
+		_ready.clear();
     }
 
     return SUCCESS;

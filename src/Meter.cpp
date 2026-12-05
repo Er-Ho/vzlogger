@@ -57,7 +57,7 @@ static const meter_details_t protocols[] = {
 	// name, alias, description, max_rds
 	METER_DETAIL(file, File, "Read from file or fifo", 32),
 	METER_DETAIL(exec, Exec, "Parse program output", 32),
-	METER_DETAIL(mqtt, Mqtt, "External MQTT polling script adapter (prototype)", 32),
+    METER_DETAIL(mqtt, Mqtt, "Subscribe to MQTT topics", 32),
 	METER_DETAIL(random, Random, "Generate random values with a random walk", 1),
 	METER_DETAIL(fluksov2, Fluksov2, "Read from Flukso's onboard SPI fifo", 16),
 	METER_DETAIL(s0, S0, "S0-meter directly connected to RS232", 4),
