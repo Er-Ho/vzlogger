@@ -1,232 +1,553 @@
+
 /**
- * Get data by calling a program
+ * Native MQTT input protocol
  *
  * @package vzlogger
- * @copyright Copyright (c) 2011 - 2023, The volkszaehler.org project
+ * @copyright Copyright (c) 2011 - 2026 The volkszaehler.org project
  * @license http://www.gnu.org/licenses/gpl.txt GNU Public License
- * @author Steffen Vogel <info@steffenvogel.de>
  */
-/*
- * This file is part of volkzaehler.org
- *
- * volkzaehler.org is free software: you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation, either version 3 of the License, or
- * any later version.
- *
- * volkzaehler.org is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with volkszaehler.org. If not, see <http://www.gnu.org/licenses/>.
- */
+#include "mqtt.hpp"
 
-#include <errno.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <sys/time.h>
-// Regex is not working with gcc-4.6
-// #include <regex>
-// #include <string>
+#include <cerrno>
+#include <cmath>
+#include <cctype>
+#include <cstdlib>
+#include <cstring>
+#include <chrono>
+#include <threads.h>
+#include <json-c/json.h>
+#include <functional>
+#include <deque>
+#include <mosquitto.h>
 
 #include "Options.hpp"
 #include "protocols/MeterMqtt.hpp"
 #include <VZException.hpp>
-#include <sys/types.h>
-#include <unistd.h>
+#include <common.h>
 
-MeterMqtt::MeterMqtt(std::list<Option> options) : Protocol("mqtt") {
+
+MeterMqtt::MeterMqtt(std::list<Option> options)
+        : vz::protocol::Protocol("mqtt"),
+          _libAcquired(false),
+          _port(1883),
+          _keepalive(60),
+          _client(NULL),
+          _loopStarted(false)
+{
+
 	OptionList optlist;
 
+	// Broker host (required)
 	try {
-		_command = optlist.lookup_string(options, "command");
+		_host = optlist.lookup_string(options, "host");
+		if (_host.empty())
+			throw vz::VZException("MQTT host must not be empty");
 	} catch (vz::VZException &e) {
-		print(log_alert, "MeterMqtt::MeterMqtt: Missing command or invalid type", name().c_str());
+		print(log_alert, "Missing or invalid host: %s", "mqtt", name().c_str());
+	}
+		// MQTT subscription (required)mqtt", 
+	try {
+		_subscription = optlist.lookup_string(options, "subscription");
+		if (_subscription.empty())
+			throw vz::VZException("MQTT subscription must not be empty");
+	} catch (vz::VZException &e) {
+		print(log_alert, "Missing or invalid subscription: %s", "mqtt", name().c_str());
 		throw;
 	}
 
-	// an optional format string for scanf()
+	// Optional broker port
 	try {
-		const char *config_format = optlist.lookup_string(options, "format");
-
-		/**
-		 * Compiling the provided format string in a format string for scanf
-		 * by replacing the following tokens
-		 *
-		 * "$v" => "%1$lf" (value)
-		 * "$i" => "%2$ms" (identifier)		(memory gets allocated by sscanf())
-		 * "$t" => "%3$lf" (timestamp)
-		 */
-
-		int config_len = strlen(config_format);
-		int scanf_len =
-			config_len +
-			15; // adding extra space for longer conversion specification in scanf_format
-
-		char *scanf_format = (char *)malloc(scanf_len); // the scanf format string
-
-		int i = 0; // index in config_format string
-		int j = 0; // index in scanf_format string
-		while (i <= config_len && j <= scanf_len) {
-			switch (config_format[i]) {
-			case '$':
-				if (i + 1 < config_len) { // introducing a token
-					switch (config_format[i + 1]) {
-					case 'v':
-						j += sprintf(scanf_format + j, "%%1$lf");
-						break;
-					case 'i':
-						j += sprintf(scanf_format + j, "%%2$ms");
-						break;
-					case 't':
-						j += sprintf(scanf_format + j, "%%3$lf");
-						break;
-					default:
-						break;
-						// Regex is not working with gcc-4.6
-						// (?<identifier>[\w]+): (?<value>[\d]+[,|.]?[?:\d]+) (?<timestamp>\d{10})
-						// case 'v': j += sprintf(scanf_format+j, "([\\d]+[.|,]?[?:\\d]+)"); break;
-						// case 'i': j += sprintf(scanf_format+j, "([\\w]+)"); break;
-						// case 't': j += sprintf(scanf_format+j, "(\\d{10})"); break;
-					}
-					i++;
-				}
-				break;
-
-			case '%':
-				scanf_format[j++] = '%'; // add double %% to escape a conversion identifier
-										 // fallthrough
-			default:
-				scanf_format[j++] = config_format[i]; // just copying
-			}
-
-			i++;
-		}
-
-		print(log_debug, "MeterMqtt::MeterMqtt: Parsed format string \"%s\" => \"%s\"",
-			  name().c_str(), config_format, scanf_format);
-		_format = scanf_format;
+		_port = optlist.lookup_int(options, "port");
 	} catch (vz::OptionNotFoundException &e) {
-		_format = ""; // use default format
-	} catch (vz::VZException &e) {
-		print(log_alert, "MeterMqtt::MeterMqtt: Failed to parse format", name().c_str());
-		throw;
+		_port = 1883;
 	}
+
+	if (_port < 1 || _port > 65535)
+		throw vz::VZException("MQTT port must be between 1 and 65535");
+
+	// Optional username
+	try {
+		_user = optlist.lookup_string(options, "user");
+	} catch (vz::OptionNotFoundException &e) {
+		_user.clear();
+	}
+
+	// Optional password
+	try {
+		_pass = optlist.lookup_string(options, "pass");
+	} catch (vz::OptionNotFoundException &e) {
+		_pass.clear();
+	}
+
+	// Optional client ID
+	try {
+		_clientId = optlist.lookup_string(options, "client_id");
+	} catch (vz::OptionNotFoundException &e) {
+		_clientId.clear();
+	}
+
+	// Optional keepalive
+	try {
+		_keepalive = optlist.lookup_int(options, "keepalive");
+	} catch (vz::OptionNotFoundException &e) {
+		_keepalive = 60;
+	}
+
+	if (_keepalive < 1)
+		throw vz::VZException("MQTT keepalive must be greater than zero");
+
+	print(log_info, "MQTT broker: %s:%d", "mqtt", _host.c_str(), _port);
+	print(log_info, "MQTT subscription: %s", "mqtt", _subscription.c_str());
 }
 
-MeterMqtt::~MeterMqtt() {}
 
+MeterMqtt::~MeterMqtt() {
+	close();
+}
+
+
+/*
+ * Establish MQTT connection and start asynchronous network loop.
+ */
 int MeterMqtt::open() {
-#ifndef METEREXEC_ROOTACCESS
-	if (geteuid() == 0) {
-		print(log_alert, "MeterMqtt::open: MeterMqtt protocol cannot be run with root privileges!",
-			  name().c_str());
+
+	if (_client != NULL)
+		return SUCCESS;
+
+	print(log_info, "MeterMqtt::open: Initializing MQTT client", "mqtt");
+
+	if (!_libAcquired) {
+		if (!mosquitto_lib_acquire()) {
+			print(log_alert, "MQTT library initialization failed", "mqtt");
+			return 1;
+		}
+		_libAcquired = true;
+	}
+	
+	_client = mosquitto_new(
+		_clientId.empty() ? NULL : _clientId.c_str(),
+		true,
+		this
+	);
+
+	if (!_client) {
+		print(log_alert, "MQTT client creation failed", "mqtt");
+		close();
+		return 1;
+	}
+
+
+	// Optional authentication
+	if (!_user.empty() || !_pass.empty()) {
+		int rc = mosquitto_username_pw_set(
+			_client,
+			_user.empty() ? NULL : _user.c_str(),
+			_pass.empty() ? NULL : _pass.c_str()
+		);
+
+		if (rc != MOSQ_ERR_SUCCESS) {
+			print(log_alert, "MeterMqtt::open: Authentication setup failed: %s",
+				  "mqtt", mosquitto_strerror(rc));
+			close();
+			return ERR;
+		}
+	}
+
+	// Register callbacks
+	mosquitto_connect_callback_set(_client, connect_callback);
+	mosquitto_disconnect_callback_set(_client, disconnect_callback);
+	mosquitto_message_callback_set(_client, message_callback);
+
+	// Reconnect automatically with increasing delay
+	mosquitto_reconnect_delay_set(_client, 1, 30, true);
+
+	// Start asynchronous connection
+	int rc = mosquitto_connect_async(
+		_client,
+		_host.c_str(),
+		_port,
+		_keepalive
+	);
+
+	if (rc != MOSQ_ERR_SUCCESS) {
+		print(log_alert, "MeterMqtt::open: Connection setup failed: %s",
+			  "mqtt", mosquitto_strerror(rc));
+
+		close();
+		return ERR;
+	}
+
+	// Start background network thread
+	rc = mosquitto_loop_start(_client);
+
+	if (rc != MOSQ_ERR_SUCCESS) {
 		print(log_alert,
-			  "                 If you really want this, compile vzlogger with:", name().c_str());
-		print(log_alert, "                 'cmake -D METEREXEC_ROOTACCESS=true .'", name().c_str());
-		return ERR;
-	}
-#else
-	print(log_info, "MeterMqtt::open: MeterMqtt protocol is compiled with root privileges!",
-		  name().c_str());
-#endif
+			  "MeterMqtt::open: Cannot start MQTT loop: rc=%d, error=%s",
+			  "mqtt", rc, mosquitto_strerror(rc));
 
-	print(log_debug, "MeterMqtt::open: Executing command line '%s'", name().c_str(), command());
-	_pipe = popen(command(), "r");
-
-	if (_pipe == NULL) {
-		print(log_alert, "MeterMqtt::open: popen(%s) failed with: %s", name().c_str(), command(),
-			  strerror(errno));
+		close();
 		return ERR;
 	}
 
-	if (_pipe != NULL) {
-		pclose(_pipe);
-		_pipe = NULL;
-	}
+	_loopStarted = true;
+
+	print(log_info, "MeterMqtt::open: MQTT network loop started","mqtt");
 
 	return SUCCESS;
 }
 
-int MeterMqtt::close() { return SUCCESS; }
 
-ssize_t MeterMqtt::read(std::vector<Reading> &rds, size_t n) {
-	char buffer[256];
-	char *string = 0;
+/*
+ * Stop MQTT network loop and release client.
+ */
+int MeterMqtt::close() {
 
-	unsigned int i = 0;
+    if (_client != NULL) {
+        print(log_info, "MeterMqtt::close: Stopping MQTT client","mqtt");
 
-	print(log_debug, "MeterMqtt::read: Calling '%s'", name().c_str(), command());
-	_pipe = popen(command(), "r");
+        mosquitto_disconnect(_client);
 
-	if (_pipe) {
-		while (i < n && !feof(_pipe)) {
-			while (i < n && fgets(buffer, 256, _pipe)) {
-				char *nl;
-				if ((nl = strrchr(buffer, '\n')))
-					*nl = '\0'; // remove trailing newlines
-				if ((nl = strrchr(buffer, '\r')))
-					*nl = '\0';
+        if (_loopStarted) {
+            mosquitto_loop_stop(_client, true);
+            _loopStarted = false;
+        }
 
-				if (_format != "") {
-					double timestamp = -1.0;
+        mosquitto_destroy(_client);
+        _client = NULL;
+    }
 
-					// at least the value has to be read
-					double value = 0.0;
+    if (_libAcquired) {
+        mosquitto_lib_release();
+        _libAcquired = false;
+    }
 
-					print(log_debug, "MeterMqtt::read: Reading line: '%s'", name().c_str(), buffer);
-					int found = sscanf(buffer, format(), &value, &string, &timestamp);
-					print(log_debug, "MeterMqtt::read: string: %s, value: %lf, timestamp: %lf",
-						  name().c_str(), string ? string : "<null>", value, timestamp);
-					// Regex is not working with gcc-4.6
-					// std::smatch result;
-					// std::string input(buffer);
-					// std::regex regex(format());
-					// bool found = regex_match(input, result, regex);
-					// print(log_debug, "MeterMqtt::read: input: %s, value: %lf, string: %s,
-					// timestamp: %lf", name().c_str(), result[0], result[1], result[2], result[3]);
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        _pending.clear();
+    }
 
-					rds[i].value(value);
-					ReadingIdentifier *rid(new StringIdentifier(string ? string : "<null>"));
-					rds[i].identifier(rid);
-					// if (found >= 1) {
-					if (found >= 2) {
-						// Regex is not working with gcc-4.6
-						// if (found) {
-						if (timestamp >= 0.0)
-							rds[i].time_from_double(timestamp);
-						else
-							rds[i].time(); // use current timestamp
-						i++;               // read successfully
-					} else {
-					    free(string);
-					    continue;
-					}
-					if (string) {
-						free(string);
-						string = 0;
-					}
-				} else { // just reading a value per line
-					rds[i].value(strtod(buffer, NULL));
-					rds[i].time();
-					ReadingIdentifier *rid(new StringIdentifier(""));
-					rds[i].identifier(rid);
+    return SUCCESS;
+}
 
-					//					if (endptr != line) {
-					i++; // read successfully
-						 //					}
-				}
-			}
-		}
 
-		print(log_debug, "MeterMqtt::read: Closing process '%s'", name().c_str(), command());
-		pclose(_pipe);
-	} else { // _pipe == NULL
-		print(log_warning, "MeterMqtt::read: popen(%s) failed with: %s", name().c_str(), command(),
-			  strerror(errno));
+/*
+ * MQTT connect callback.
+ * Subscribe again after every successful connection/reconnection.
+ */
+void MeterMqtt::connect_callback(
+	struct mosquitto *mosq,
+	void *userdata,
+	int result) {
+
+	MeterMqtt *meter = static_cast<MeterMqtt *>(userdata);
+
+	if (result != 0) {
+		print(log_warning, "MQTT connection failed: %d", "mqtt", result);
+		return;
 	}
 
-	return i;
+	print(log_info, "MQTT connected, subscribing to %s",
+		 "mqtt", meter->_subscription.c_str());
+
+	int rc = mosquitto_subscribe(
+		mosq,
+		NULL,
+		meter->_subscription.c_str(),
+		0
+	);
+
+	if (rc != MOSQ_ERR_SUCCESS) {
+		print(log_warning, "MQTT subscription failed: %s",
+			  "mqtt", mosquitto_strerror(rc));
+	}
+}
+
+
+/*
+ * MQTT disconnect callback.
+ * The mosquitto network loop handles reconnect attempts.
+ */
+void MeterMqtt::disconnect_callback(
+	struct mosquitto *mosq,
+	void *userdata,
+	int result) {
+
+	if (result != 0) {
+		print(log_warning, "MQTT disconnected: %s",
+			  "mqtt", mosquitto_strerror(result));
+	} else {
+		print(log_info, "MQTT disconnected", "mqtt");
+	}
+}
+
+
+/*
+ * Convert a complete numeric MQTT payload into a double.
+ * Invalid values such as unknown, unavailable or JSON are ignored.
+ */
+bool MeterMqtt::parse_numeric_payload(
+	const void *payload,
+	int length,
+	double &value) const {
+
+	if (payload == NULL || length <= 0)
+		return false;
+
+	std::string text(
+		static_cast<const char *>(payload),
+		static_cast<size_t>(length)
+	);
+
+	const char *begin = text.c_str();
+
+	while (*begin && std::isspace(static_cast<unsigned char>(*begin)))
+		++begin;
+
+	if (*begin == '\0')
+		return false;
+
+	errno = 0;
+	char *end = NULL;
+
+	double parsed = std::strtod(begin, &end);
+
+	if (begin == end || errno == ERANGE || !std::isfinite(parsed))
+		return false;
+
+	while (*end && std::isspace(static_cast<unsigned char>(*end)))
+		++end;
+
+	// Reject trailing non-numeric characters
+	if (*end != '\0')
+		return false;
+
+	value = parsed;
+	return true;
+}
+
+
+/*
+ * MQTT message callback.
+ * Store the newest valid numeric value for each topic.
+ */
+/*
+ * MQTT message callback.
+ * Store the complete payload and receive timestamp.
+ */
+void MeterMqtt::message_callback(
+    struct mosquitto *mosq,
+    void *userdata,
+    const struct mosquitto_message *msg) {
+
+    MeterMqtt *meter = static_cast<MeterMqtt *>(userdata);
+
+    if (msg == NULL || msg->topic == NULL || msg->payload == NULL)
+        return;
+
+    MqttReading reading;
+
+    reading.payload.assign(
+        static_cast<const char *>(msg->payload),
+        msg->payloadlen
+    );
+
+    // Timestamp is the actual MQTT receive time
+    gettimeofday(&reading.timestamp, NULL);
+
+    {
+        std::lock_guard<std::mutex> lock(meter->_mutex);
+
+        // Keep the newest payload for each topic
+        meter->_pending[msg->topic] = reading;
+    }
+
+    meter->_cv.notify_one();
+
+	print(log_finest,
+		  "MQTT received %s",
+		  "mqtt",
+		  msg->topic);
+}
+
+/*
+ * Return pending MQTT values as normal vzlogger readings.
+ *
+ * Supports:
+ * - Direct numeric MQTT payloads
+ * - JSON objects
+ * - Nested JSON objects
+ * - JSON arrays
+ *
+ * Wait until at least one new reading is available.
+ */
+ssize_t MeterMqtt::read(std::vector<Reading> &rds, size_t n) {
+
+    size_t count = 0;
+
+    std::unique_lock<std::mutex> lock(_mutex);
+
+    // Wait until at least one ready reading is available.
+    while (_ready.empty()) {
+
+        while (_pending.empty()) {
+
+            _cv.wait_for(lock, std::chrono::seconds(1));
+
+            lock.unlock();
+            _safe_to_cancel();
+            lock.lock();
+        }
+
+        // Process all pending MQTT messages.
+        std::map<std::string, MqttReading>::iterator it =
+            _pending.begin();
+
+        while (it != _pending.end()) {
+
+            const std::string topic = it->first;
+            const MqttReading message = it->second;
+
+            double value = 0.0;
+
+            // Case 1: Direct numeric MQTT payload.
+            if (parse_numeric_payload(
+                    message.payload.c_str(),
+                    static_cast<int>(message.payload.size()),
+                    value)) {
+
+                ReadyReading ready;
+                ready.value = value;
+                ready.timestamp = message.timestamp;
+                ready.identifier = topic;
+
+                _ready.push_back(ready);
+
+                print(log_debug,
+					  "%s = %.6f",
+					  "mqtt",
+					  topic.c_str(), value);
+            }
+
+            // Case 2: JSON payload.
+            else {
+
+                // Add whitespace so json-c can finish parsing
+                // even if the original payload has no trailing newline.
+                std::string jsonText = message.payload;
+                jsonText.push_back(' ');
+
+                json_tokener *tokener = json_tokener_new();
+
+                json_object *root = json_tokener_parse_ex(
+                    tokener,
+                    jsonText.c_str(),
+                    static_cast<int>(jsonText.size())
+                );
+
+                enum json_tokener_error error =
+                    json_tokener_get_error(tokener);
+
+                if (error == json_tokener_success && root != NULL) {
+
+                    // Recursively extract all numeric JSON values.
+                    std::function<void(json_object *, const std::string &)> flatten;
+
+                    flatten = [&](json_object *obj,
+                                  const std::string &path) {
+
+                        if (obj == NULL)
+                            return;
+
+                        enum json_type type = json_object_get_type(obj);
+
+                        // Numeric value.
+                        if (type == json_type_int ||
+                            type == json_type_double) {
+
+                            ReadyReading ready;
+                            ready.value = json_object_get_double(obj);
+                            ready.timestamp = message.timestamp;
+                            ready.identifier = topic + ":" + path;
+
+                            _ready.push_back(ready);
+
+							print(log_debug,
+								  "%s = %.6f",
+								  "mqtt",
+								  ready.identifier.c_str(), ready.value);
+                        }
+
+                        // Nested object.
+                        else if (type == json_type_object) {
+
+                            json_object_object_foreach(obj, key, val) {
+
+                                std::string childPath =
+                                    path.empty()
+                                    ? key
+                                    : path + "." + key;
+
+                                flatten(val, childPath);
+                            }
+                        }
+
+                        // Array.
+                        else if (type == json_type_array) {
+
+                            size_t length =
+                                json_object_array_length(obj);
+
+                            for (size_t i = 0; i < length; ++i) {
+
+                                json_object *element =
+                                    json_object_array_get_idx(obj, i);
+
+                                std::string childPath =
+                                    path.empty()
+                                    ? std::to_string(i)
+                                    : path + "." + std::to_string(i);
+
+                                flatten(element, childPath);
+                            }
+                        }
+
+                        // Strings, booleans and null are ignored.
+                    };
+
+                    flatten(root, "");
+
+                    json_object_put(root);
+                }
+                else {
+
+                    print(log_debug,
+                          "Ignoring invalid or non-numeric MQTT payload on %s", "mqtt", topic.c_str());
+                }
+
+                json_tokener_free(tokener);
+            }
+
+            it = _pending.erase(it);
+        }
+    }
+
+    // Transfer ready readings to vzlogger.
+    while (!_ready.empty() && count < n) {
+
+        ReadyReading ready = _ready.front();
+        _ready.pop_front();
+
+        rds[count].value(ready.value);
+        rds[count].time(ready.timestamp);
+
+        ReadingIdentifier *rid(
+            new StringIdentifier(ready.identifier)
+        );
+
+        rds[count].identifier(rid);
+
+        ++count;
+    }
+
+    return static_cast<ssize_t>(count);
 }
