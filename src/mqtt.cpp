@@ -9,13 +9,50 @@
 #include <cassert>
 #include <sstream>
 #include <unistd.h>
+#include <pthread.h>
 
 // global var:
 MqttClient *mqttClient = 0;
 volatile bool endMqttClientThread = false;
 
+static pthread_mutex_t mosquittoLibMutex = PTHREAD_MUTEX_INITIALIZER;
+static unsigned int mosquittoLibUsers = 0;
+static bool mosquittoLibInitialized = false;
+
+bool mosquitto_lib_acquire() {
+    pthread_mutex_lock(&mosquittoLibMutex);
+
+    if (mosquittoLibUsers == 0) {
+        if (mosquitto_lib_init() != MOSQ_ERR_SUCCESS) {
+            pthread_mutex_unlock(&mosquittoLibMutex);
+            return false;
+        }
+        mosquittoLibInitialized = true;
+    }
+
+    ++mosquittoLibUsers;
+    pthread_mutex_unlock(&mosquittoLibMutex);
+    return true;
+}
+
+void mosquitto_lib_release() {
+    pthread_mutex_lock(&mosquittoLibMutex);
+
+    if (mosquittoLibUsers > 0) {
+        --mosquittoLibUsers;
+
+        if (mosquittoLibUsers == 0 && mosquittoLibInitialized) {
+            mosquitto_lib_cleanup();
+            mosquittoLibInitialized = false;
+        }
+    }
+
+    pthread_mutex_unlock(&mosquittoLibMutex);
+}
+
 // class impl.
-MqttClient::MqttClient(struct json_object *option) : _enabled(false) {
+MqttClient::MqttClient(struct json_object *option)
+    : _enabled(false), _libAcquired(false) {
 
 	print(log_finest, "MqttClient::MqttClient called", "mqtt");
 	if (option) {
@@ -79,22 +116,27 @@ MqttClient::MqttClient(struct json_object *option) : _enabled(false) {
 		_topic += '/';
 
 	// mosquitto lib init:
-	if (mosquitto_lib_init() != MOSQ_ERR_SUCCESS) {
-		print(log_alert, "libmosquitto init failed! Stopped.", "mqtt");
-		_enabled = false;
-	}
+    if (!mosquitto_lib_acquire()) {
+        print(log_alert, "libmosquitto init failed! Stopped.", "mqtt");
+        _enabled = false;
+        return;
+    }
+    _libAcquired = true;
 
-	// check mosquitto version:
-	int major = -1;
-	int minor = -1;
-	int revision = -1;
-	mosquitto_lib_version(&major, &minor, &revision); // tested with 1.4.15
-	print(log_finest, "using libmosquitto %d.%d.%d", "mqtt", major, minor, revision);
-	if (major != LIBMOSQUITTO_MAJOR) {
-		print(log_alert, "Wrong libmosquitto major version! %d vs. expected %d! Stopped.", "mqtt",
-			  major, LIBMOSQUITTO_MAJOR);
-		_enabled = false;
-	}
+    int major = -1;
+    int minor = -1;
+    int revision = -1;
+    mosquitto_lib_version(&major, &minor, &revision);
+
+    print(log_finest, "using libmosquitto %d.%d.%d",
+          "mqtt", major, minor, revision);
+
+    if (major != LIBMOSQUITTO_MAJOR) {
+        print(log_alert,
+              "Wrong libmosquitto major version! %d vs. expected %d! Stopped.",
+              "mqtt", major, LIBMOSQUITTO_MAJOR);
+        _enabled = false;
+    }
 
 	if (isConfigured()) {
 		std::ostringstream id;
@@ -216,7 +258,11 @@ MqttClient::~MqttClient() {
 		}
 		mosquitto_destroy(_mcs);
 	}
-	mosquitto_lib_cleanup(); // this assumes nobody else is using libmosquitto!
+	// mosquitto_lib_cleanup(); // this assumes nobody else is using libmosquitto!
+	if (_libAcquired) {
+        mosquitto_lib_release();
+        _libAcquired = false;
+    }
 }
 
 void MqttClient::ChannelEntry::generateNames(const std::string &prefix, Channel &ch) {

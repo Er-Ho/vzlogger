@@ -325,11 +325,6 @@ bool MeterMqtt::parse_numeric_payload(
 	return true;
 }
 
-
-/*
- * MQTT message callback.
- * Store the newest valid numeric value for each topic.
- */
 /*
  * MQTT message callback.
  * Store the complete payload and receive timestamp.

@@ -32,6 +32,7 @@ class MqttClient {
 	void message_callback(struct mosquitto *mosq, const struct mosquitto_message *msg);
 
 	bool _enabled;
+	bool _libAcquired;
 	std::string _host;
 	int _port = 0;
 	int _keepalive = 10;
@@ -67,6 +68,8 @@ class MqttClient {
 	std::unordered_map<std::string, ChannelEntry> _chMap;
 };
 
+bool mosquitto_lib_acquire();
+void mosquitto_lib_release();
 extern MqttClient *mqttClient;
 
 void *mqtt_client_thread(void *arg);
