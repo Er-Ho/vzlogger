@@ -3,8 +3,13 @@
 # Binaries
 src/vzlogger
 
+# config Files
+etc/vzlogger.conf
+etc/vzlogger.conf.backup*
+
 # directories from install.sh
 libs/
+bin/
 build*/
 
 # Compiled Object files
