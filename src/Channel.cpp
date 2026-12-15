@@ -29,6 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <cmath>
 
 #include "common.h"
 
@@ -39,7 +40,8 @@ int Channel::instances = 0;
 Channel::Channel(const std::list<Option> &pOptions, const std::string apiProtocol,
 				 const std::string uuid, ReadingIdentifier::Ptr pIdentifier)
 	: _thread_running(false), _options(pOptions), _buffer(new Buffer()), _identifier(pIdentifier),
-	  _last(0), _uuid(uuid), _apiProtocol(apiProtocol), _duplicates(0) {
+	_last(0), _uuid(uuid), _apiProtocol(apiProtocol),
+	_duplicates(0), _scaler(1.0) {	  
 	id = instances++;
 
 	// set channel name
@@ -87,6 +89,29 @@ Channel::Channel(const std::list<Option> &pOptions, const std::string apiProtoco
 	}
 
 	try {
+        	const Option &scalerOption = optlist.lookup(pOptions, "scaler");
+
+        	if (scalerOption.type() == Option::type_double) {
+            	_scaler = (double)scalerOption;
+        	} else if (scalerOption.type() == Option::type_int) {
+            	_scaler = (int)scalerOption;
+        	} else {
+            	throw vz::VZException("scaler must be a number");
+        	}
+
+        	if (!std::isfinite(_scaler))
+            	throw vz::VZException("scaler must be a finite number");
+
+    	} catch (vz::OptionNotFoundException &e) {
+        	_scaler = 1.0;
+    	} catch (vz::VZException &e) {
+        	std::stringstream oss;
+        	oss << e.what();
+        	print(log_alert, "Invalid parameter scaler (%s)", name(), oss.str().c_str());
+        	throw;
+    	}
+
+    try {
 		_mqttTopic = optlist.lookup_string(pOptions, "mqtt_topic");
 	} catch (vz::OptionNotFoundException &e) {
 		// optional, defaults to empty string

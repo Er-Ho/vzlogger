@@ -149,7 +149,7 @@
                     "description": "type of connected meter."
                 },
                 "scaler": {
-                    "type": "integer",
+                    "type": "number",
                     "default": 1,
                     "description": "scaling factor to use."
                 },

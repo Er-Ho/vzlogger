@@ -87,7 +87,15 @@ class Channel {
 	const std::string apiProtocol() { return _apiProtocol; }
 
 	void last(Reading *rd) { _last = rd; }
-	void push(const Reading &rd) { _buffer->push(rd); }
+
+	// changed for scaling of values (erho 26.12.12)
+	void push(const Reading &rd) {
+    		Reading scaled(rd);
+    		scaled.value(rd.value() * _scaler);
+    		_buffer->push(scaled);
+	}
+	double scaler() const { return _scaler; }
+
 	std::string dump() { return _buffer->dump(); }
 	Buffer::Ptr buffer() { return _buffer; }
 
@@ -129,6 +137,7 @@ class Channel {
 	std::string _uuid;        // unique identifier for middleware
 	std::string _apiProtocol; // protocol of api to use for logging
 	int _duplicates;          // how to handle duplicate values (see conf)
+	double _scaler;           // multiplier applied to all incoming readings
 };
 
 #endif /* _CHANNEL_H_ */

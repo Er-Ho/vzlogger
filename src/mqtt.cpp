@@ -290,6 +290,8 @@ void MqttClient::ChannelEntry::generateNames(const std::string &prefix, Channel 
 	std::string uuid = ch.uuid();
 	if (uuid.length())
 		_announceValues.emplace_back("uuid", uuid);
+
+	_announceValues.emplace_back("scaler", std::to_string(ch.scaler()));
 }
 
 void MqttClient::publish(Channel::Ptr ch, Reading &rds, bool aggregate) {
@@ -321,7 +323,7 @@ void MqttClient::publish(Channel::Ptr ch, Reading &rds, bool aggregate) {
 		for (auto &v : entry._announceValues) {
 			std::string name = entry._announceName + v.first;
 			int res = mosquitto_publish(_mcs, 0, name.c_str(), v.second.length(), v.second.c_str(),
-										_qos, _retain);
+										_qos, true);
 			if (res != MOSQ_ERR_SUCCESS) {
 				print(log_finest, "mosquitto_publish announce \"%s\" failed: %s", "mqtt",
 					  name.c_str(), mosquitto_strerror(res));
